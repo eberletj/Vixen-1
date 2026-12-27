@@ -18,6 +18,18 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 		[DataMember] private int _lightsPerString;
 		[DataMember] private int _degrees;
 		[DataMember] private int _degreeOffset = 0;
+		[DataMember(EmitDefaultValue = false)] private double _turns;
+		[DataMember(EmitDefaultValue = false)] private SpiralWindingDirection _windingDirection;
+
+		/// <summary>Specifies the winding direction from the base to the top, viewed from above.</summary>
+		public enum SpiralWindingDirection
+		{
+			/// <summary>Winds clockwise.</summary>
+			Clockwise,
+
+			/// <summary>Winds counterclockwise.</summary>
+			Counterclockwise
+		}
 
 		[DataMember] private PreviewPoint _topRight, _bottomLeft;
 
@@ -241,6 +253,35 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 			}
 		}
 
+		/// <summary>Gets or sets the number of turns wound by each standard light string. Zero draws straight strings.</summary>
+		[Category("Settings"),
+		 DisplayName("Turns"),
+		 Description("Turns from base to top for standard light strings. Zero draws straight strings.")]
+		public double Turns
+		{
+			get => _turns;
+			set
+			{
+				_turns = double.IsFinite(value) ? Math.Max(0, value) : 0;
+				Layout();
+			}
+		}
+
+		/// <summary>Gets or sets the direction that standard light strings wind from the base to the top.</summary>
+		[Category("Settings"),
+		 DisplayName("Winding Direction"),
+		 Description("Direction of winding from base to top, viewed from above.")]
+		public SpiralWindingDirection WindingDirection
+		{
+			get => _windingDirection;
+			set
+			{
+				_windingDirection = value;
+				Layout();
+			}
+		}
+
+		/// <summary>Gets or sets the number of preview lights on each string.</summary>
 		[Category("Settings"),
 		 DisplayName("Lights Per String"),
 		 Description("The number of lights on each string of the Mega Tree")]
@@ -249,9 +290,22 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 			set
 			{
 				_lightsPerString = value;
-				foreach (PreviewLine line in _strings) {
+				foreach (PreviewLine line in _strings)
+				{
+					int previousCount = line.PixelCount;
+					var channel = line.StringType == StringTypes.Standard
+						? line.Pixels.FirstOrDefault()?.Node
+						: null;
 					line.PixelCount = _lightsPerString;
+					if (channel != null)
+					{
+						for (int index = previousCount; index < line.PixelCount; index++)
+						{
+							line.Pixels[index].Node = channel;
+						}
+					}
 				}
+				Layout();
 			}
 			get { return _lightsPerString; }
 		}
@@ -362,6 +416,7 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 				Layout();
 			}
 		}
+        /// <inheritdoc />
         public override void Match(PreviewBaseShape matchShape)
         {
             PreviewMegaTree shape = (matchShape as PreviewMegaTree);
@@ -372,6 +427,8 @@ namespace VixenModules.Preview.VixenPreview.Shapes
             TopWidth = shape.TopWidth;
             BaseHeight = shape.BaseHeight;
             Degrees = shape.Degrees;
+			_turns = shape._turns;
+			_windingDirection = shape._windingDirection;
             _bottomRight.X = _topLeft.X + (shape._bottomRight.X - shape._topLeft.X);
             _bottomRight.Y = _topLeft.Y + (shape._bottomRight.Y - shape._topLeft.Y);
 			base.Match(shape);
@@ -426,6 +483,7 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 			}
 		}
 
+		/// <inheritdoc />
 		public override void Layout()
 		{
 			if (_bottomRight != null && _topLeft != null)
@@ -440,6 +498,12 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 				double bottomTopOffset = _bottomRight.Y - _baseHeight;
 
 				double totalStringsInEllipse = Math.Ceiling((360d / Convert.ToDouble(_degrees)) * Convert.ToDouble(StringCount));
+				// Use the same angular spacing as GetEllipsePoints so each string starts at its original base position.
+				double angleStep = _degrees <= 180
+					? Math.PI / (totalStringsInEllipse / 2 - 1)
+					: Math.Tau / totalStringsInEllipse;
+				bool windStrings = StringType == StringTypes.Standard && _turns > 0;
+				double[] spiralDistances = windStrings ? GetSpiralDistances(width, height) : [];
 
 				_topEllipsePoints = PreviewTools.GetEllipsePoints(topLeftOffset,
 																  _topLeft.Y,
@@ -472,10 +536,83 @@ namespace VixenModules.Preview.VixenPreview.Shapes
 							line.SetPoint0(_base.X, _base.Y);
 					        line.SetPoint1(_top.X, _top.Y);
 							line.ZoomLevel = 1;
-					        line.Layout();
+							if (windStrings && line.StringType == StringTypes.Standard)
+							{
+								double baseAngle = _degreeOffset * Math.PI / 180 + (_stringCount - 1 - stringNum) * angleStep;
+								LayoutSpiralString(line.Pixels, baseAngle, width, bottomTopOffset, topLeftOffset, spiralDistances);
+							}
+							else
+							{
+								line.Layout();
+							}
 					    }
 					}
 				}
+			}
+		}
+
+		private double[] GetSpiralDistances(int width, int height)
+		{
+			// Integrate distance along the conical winding before projecting it onto the preview.
+			// All strands share this table because their starting angles do not affect their lengths.
+			const int sampleCount = 256;
+			var distances = new double[sampleCount + 1];
+			double baseRadius = width / 2d;
+			double radiusChange = _topWidth / 2d - baseRadius;
+			double axialChange = height - (_baseHeight + (double)_topHeight) / 2;
+			double scale = Math.Max(1, _turns);
+			double radialSpeed = radiusChange / scale;
+			double axialSpeed = axialChange / scale;
+			double angularSpeed = Math.Tau * (_turns / scale);
+
+			for (int sample = 1; sample <= sampleCount; sample++)
+			{
+				double radius = baseRadius + radiusChange * (sample - 0.5) / sampleCount;
+				double tangentSpeed = radius * angularSpeed;
+				distances[sample] = distances[sample - 1] +
+					Math.Sqrt(radialSpeed * radialSpeed + axialSpeed * axialSpeed + tangentSpeed * tangentSpeed) / sampleCount;
+			}
+
+			return distances;
+		}
+
+		private void LayoutSpiralString(List<PreviewPixel> pixels, double baseAngle, int width, double baseTop, double topLeft,
+			double[] distances)
+		{
+			double baseCenterX = _topLeft.X + width / 2d;
+			double baseCenterY = baseTop + _baseHeight / 2d;
+			double topCenterX = topLeft + _topWidth / 2d;
+			double topCenterY = _topLeft.Y + _topHeight / 2d;
+			int direction = _windingDirection == SpiralWindingDirection.Counterclockwise ? -1 : 1;
+			int intervals = Math.Max(1, pixels.Count - 1);
+			int sample = 1;
+			double totalDistance = distances[^1];
+
+			for (int index = 0; index < pixels.Count; index++)
+			{
+				double progress = (double)index / intervals;
+				if (totalDistance > 0 && index > 0 && index < intervals)
+				{
+					double distance = totalDistance * progress;
+					while (sample < distances.Length - 1 && distances[sample] < distance)
+					{
+						sample++;
+					}
+
+					double segmentFraction = (distance - distances[sample - 1]) / (distances[sample] - distances[sample - 1]);
+					progress = (sample - 1 + segmentFraction) / (distances.Length - 1);
+				}
+
+				double angle = baseAngle + direction * Math.Tau * ((_turns * progress) % 1);
+				double radiusX = (width + (_topWidth - width) * progress) / 2;
+				double radiusY = (_baseHeight + (_topHeight - _baseHeight) * progress) / 2;
+				double x = baseCenterX + (topCenterX - baseCenterX) * progress + radiusX * Math.Cos(angle);
+				double y = baseCenterY + (topCenterY - baseCenterY) * progress + radiusY * Math.Sin(angle);
+				var point = PreviewTools.TransformPreviewPoint(this, new PreviewPoint((int)x, (int)y), ZoomLevel);
+
+				// Each bulb retains its existing element binding as the string changes shape.
+				pixels[index].X = point.X;
+				pixels[index].Y = point.Y;
 			}
 		}
 

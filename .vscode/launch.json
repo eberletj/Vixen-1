@@ -1,0 +1,14 @@
+{
+	"version": "0.2.0",
+	"configurations": [
+		{
+			"name": "Vixen (Debug x64)",
+			"type": "coreclr",
+			"request": "launch",
+			"preLaunchTask": "Build Vixen (Debug x64)",
+			"program": "${workspaceFolder}/Debug/Output/Vixen.Application.exe",
+			"cwd": "${workspaceFolder}/Debug/Output",
+			"console": "internalConsole"
+		}
+	]
+}
